@@ -39,9 +39,11 @@ __FBSDID("$FreeBSD: src/usr.bin/makewhatis/makewhatis.c,v 1.9 2002/09/04 23:29:0
 #define SLIST_HEAD_INITIALIZER(head) { NULL }
 #endif
 
+#include <assert.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <err.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,6 +51,11 @@ __FBSDID("$FreeBSD: src/usr.bin/makewhatis/makewhatis.c,v 1.9 2002/09/04 23:29:0
 #include <stringlist.h>
 #include <unistd.h>
 #include <zlib.h>
+
+#ifdef __APPLE__
+#include <System/sys/codesign.h>
+#include <dispatch/dispatch.h>
+#endif /* __APPLE__ */
 
 #define DEFAULT_MANPATH		"/usr/share/man"
 #define LINE_ALLOC		4096
@@ -328,6 +335,29 @@ trap_signal(int sig __unused)
 	exit(1);
 }
 
+static inline int
+sanitize_open_flags(int flags)
+{
+#ifdef __APPLE__
+	static int no_follow_links = 0;
+	
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		// When the process has CS_INSTALLER abilities, do not allow it to follow any symlinks within any path components
+		uint32_t cs_flags = 0;
+		if (csops(getpid(), CS_OPS_STATUS, &cs_flags, sizeof(cs_flags)) == 0 && (cs_flags & CS_INSTALLER)) {
+			no_follow_links = 1;
+		}
+	});
+	
+	// rdar://141838073 (makewhatis: Follows untrusted symlinks into SIP protected locations when CS_INSTALLER is present)
+	if (no_follow_links) {
+		flags = (flags | O_NOFOLLOW_ANY) & ~O_NOFOLLOW; // Passing O_NOFOLLOW_ANY with O_NOFOLLOW to open() returns EINVAL
+	}
+#endif /* __APPLE__ */
+	return flags;
+}
+
 /*
  * Attempts to open an output file.  Returns NULL if unsuccessful.
  */
@@ -341,8 +371,8 @@ open_output(char *name, int dir_fd, char *rel_name)
 	whatis_lines = sl_init();
 	if (append) {
 		char line[LINE_ALLOC];
-
-		output_fd = openat(dir_fd, rel_name, O_RDONLY);
+		int o_flags = sanitize_open_flags(O_RDONLY);
+		output_fd = openat(dir_fd, rel_name, o_flags);
 		if (output_fd == -1) {
 			warn("%s", name);
 			exit_code = 1;
@@ -371,7 +401,8 @@ open_output(char *name, int dir_fd, char *rel_name)
 	 * into a random location.
 	 * See rdar://problem/55280616
 	 */
-	output_fd = openat(dir_fd, rel_name, O_WRONLY | O_NOFOLLOW | O_CREAT | O_TRUNC, 0644);
+	int o_flags = sanitize_open_flags(O_WRONLY | O_NOFOLLOW | O_CREAT | O_TRUNC);
+	output_fd = openat(dir_fd, rel_name, o_flags, 0644);
 	if (output_fd == -1) {
 		warn("%s", name);
 		exit_code = 1;
@@ -452,12 +483,12 @@ finish_whatis(FILE *output, char *mandir, int mandir_fd)
  * Tests to see if the given directory has already been visited.
  */
 static int
-already_visited(char *dir)
+already_visited(int dir_fd, char *dir)
 {
 	struct stat st;
 	struct visited_dir *visit;
 
-	if (stat(dir, &st) < 0) {
+	if (fstat(dir_fd, &st) < 0) {
 		warn("%s", dir);
 		exit_code = 1;
 		return 1;
@@ -484,6 +515,27 @@ static char *
 trim_rhs(char *str)
 {
 	char *rhs = &str[strlen(str)];
+#ifdef __APPLE__
+	/*
+	 * rdar://problem/98066956 - Scan for an inline comment and trim from
+	 * that instead.
+	 */
+	char *comment = rhs;
+
+	while (--comment > str) {
+		if (*comment == '"' && *(comment - 1) == '\\') {
+			/*
+			 * The expectation in the below block is that we're at
+			 * *rhs == '\0' upon entry, so we set rhs to the begin
+			 * comment indicator and zap it without any further
+			 * movement.
+			 */
+			rhs = comment - 1;
+			*rhs = '\0';
+			break;
+		}
+	}
+#endif
 	while (--rhs > str && isspace(*rhs))
 		;
 	*++rhs = '\0';
@@ -730,7 +782,33 @@ collect_names(StringList *names, char *text)
 	}
 }
 
-enum { STATE_UNKNOWN, STATE_MANSTYLE, STATE_MDOCNAME, STATE_MDOCDESC };
+static int
+roff_macro_endmarker(const char *line, char **marker)
+{
+	const char *lspc;
+
+	/* Skip past the directive. */
+	line += 3;
+	if (*line == '1')
+		line++;
+
+	/* Guaranteed by the caller, line == ".de " or ".de1 " at a minimum. */
+	assert(*line == ' ');
+	lspc = strrchr(line, ' ');
+	/* No further spaces? no end macro marker. */
+	if (lspc == line || *(lspc + 1) == '\0') {
+		*marker = NULL;
+		return (0);
+	}
+
+	*marker = strdup(lspc + 1);
+	if (*marker == NULL)
+		return (ENOMEM);
+	return (0);
+}
+
+enum { STATE_UNKNOWN, STATE_MANSTYLE, STATE_MDOCNAME, STATE_MDOCDESC,
+    STATE_ROFF_MACRO};
 
 /*
  * Processes a man page source into a single whatis line and adds it
@@ -743,8 +821,8 @@ process_page(struct page_info *page, char *section_dir)
 	char buffer[4096];
 	char *line;
 	StringList *names;
-	char *descr;
-	int state = STATE_UNKNOWN;
+	char *descr, *endmarker = NULL;
+	int error, state = STATE_UNKNOWN;
 	size_t i;
 
 	sbuf_clear(whatis_proto);
@@ -768,14 +846,53 @@ process_page(struct page_info *page, char *section_dir)
 				state = STATE_MDOCNAME;
 			continue;
 		/*
+		 * Inside of a macro definition in an old-style .SH NAME
+		 * section.
+		 */
+		case STATE_ROFF_MACRO:
+			/*
+			 * If the line doesn't begin with a dot, then we're
+			 * definitely not looking at the end and we'll just eat
+			 * the line.  Otherwise, we'll check if the remainder
+			 * matches our endmacro and switch back to parsing the
+			 * .SH section.
+			 */
+			if (*line == '.') {
+				const char *check;
+
+				line++;
+				trim_rhs(line);
+				check = endmarker;
+				if (check == NULL)
+					check = ".";
+				if (strcmp(line, check) == 0) {
+					/* Out! */
+					free(endmarker);
+					endmarker = NULL;
+					state = STATE_MANSTYLE;
+				}
+			}
+
+			continue;
+		/*
 		 * Inside an old-style .SH NAME section.
 		 */
 		case STATE_MANSTYLE:
 			if ((strncmp(line, ".SH", 3) == 0) || (strncmp(line, ".SS", 3) == 0))
 				break;
 			trim_rhs(line);
-			if (strcmp(line, ".") == 0)
+			if (strcmp(line, ".") == 0 ||
+			    strncmp(line, ".nr ", 4) == 0)
 				continue;
+			if (strncmp(line, ".de1 ", 4) == 0 ||
+			    strncmp(line, ".de ", 3) == 0) {
+				/* Switch to macro processing for a bit. */
+				error = roff_macro_endmarker(line, &endmarker);
+				if (error != 0)
+					errc(1, error, "roff_macro_endmarker");
+				state = STATE_ROFF_MACRO;
+				continue;
+			}
 			if (strncmp(line, ".IX", 3) == 0) {
 				line += 3;
 				line = skip_spaces(line);
@@ -811,6 +928,7 @@ process_page(struct page_info *page, char *section_dir)
 		}
 		break;
 	}
+	free(endmarker);
 	gzclose(in);
 	sbuf_strip(whatis_proto, " \t.-");
 	line = sbuf_content(whatis_proto);
@@ -949,17 +1067,22 @@ process_mandir(char *dir_name)
 	struct dirent *entry;
 	struct stat st;
 
-	if (already_visited(dir_name))
-		return;
-	if (verbose)
-		fprintf(stderr, "man directory %s\n", dir_name);
-
-	dir_fd = open(dir_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	int o_flags = sanitize_open_flags(O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+	dir_fd = open(dir_name, o_flags);
 	if (dir_fd == -1) {
 		warn("%s", dir_name);
 		exit_code = 1;
 		return;
 	}
+	
+	if (already_visited(dir_fd, dir_name)) {
+		close(dir_fd);
+		return;
+	}
+	if (verbose) {
+		fprintf(stderr, "man directory %s\n", dir_name);
+	}
+	
 	dir = fdopendir(dir_fd);
 	if (dir == NULL) {
 		warn("%s", dir_name);

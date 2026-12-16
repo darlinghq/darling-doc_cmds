@@ -2,7 +2,7 @@
 
 ## Upstream URL
 
-https://github.com/apple-oss-distributions/doc_cmds/tree/doc_cmds-53.100.1
+https://github.com/apple-oss-distributions/doc_cmds/tree/doc_cmds-69
 
 ## Updating Source
 
